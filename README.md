@@ -11,6 +11,7 @@ Reusable GitHub Actions CI/CD workflows.
 | `cd-python.yaml` | Build multi-arch Docker image and push to GHCR, passing `PYTHON_VERSION` build arg |
 | `cd-go.yaml` | Build multi-arch Docker image and push to GHCR, passing `GO_VERSION` (from `go.mod`) build arg |
 | `onboard-app.yaml` | Onboard the app onto the GitOps repo [`pslabs2/infra`](https://github.com/pslabs2/infra) (Argo CD app of apps) |
+| `deploy-app.yaml` | Roll out newly published images of an onboarded app by updating its image tags and digests in the infra repo |
 
 ## Usage
 
@@ -101,6 +102,33 @@ Images are published as `ghcr.io/<owner>/<repo>` (override with `image-name`) an
 - **Idempotent**: once onboarded, later runs only print a notice. Set `overwrite: true` to regenerate the files, which discards edits made in infra. The job refuses to reuse another Application's name or namespace.
 - **Credentials**: `GITHUB_TOKEN` can't write to another repo. Use a GitHub App installed on the infra repo with **Contents: read and write** (`app-client-id` + the `app-private-key` secret), or a fine-grained PAT with the same permission (the `infra-token` secret). Organization-level variables and secrets let every repo created from the template use them. `dry-run: true` renders and validates without credentials or pushing.
 
-After onboarding, the infra repo is the source of truth. To roll out a new image, change `image.tag` and `image.digest` in `apps/<app>/values.yaml`.
+After onboarding, the infra repo is the source of truth. New images are rolled out by `deploy-app.yaml` (below), or by hand by changing `image.tag` and `image.digest` in `apps/<app>/values.yaml`.
+
+### Continuous deployment to infra
+
+`deploy-app.yaml` sets `image.tag` and `image.digest` of the app's components in `apps/<app>/values.yaml` to the image just published, validates the chart with `helm lint`, and commits to the infra repo, so Argo CD rolls it out. Call it after the image jobs:
+
+```yaml
+# in .github/workflows/cd.yaml, after the image jobs
+  deploy:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    needs: [backend, frontend]
+    uses: pslabs2/workflows/.github/workflows/deploy-app.yaml@main
+    permissions:
+      contents: read
+      packages: read  # to resolve image digests
+    with:
+      app-client-id: ${{ vars.INFRA_APP_CLIENT_ID }}
+    secrets:
+      app-private-key: ${{ secrets.INFRA_APP_PRIVATE_KEY }}
+      infra-token: ${{ secrets.INFRA_TOKEN }}
+```
+
+- **Components**: every enabled component whose `image.repository` is `<image-prefix>` or `<image-prefix>-*` (this repo's images), so third-party images are left alone. Set `components` to pick them explicitly.
+- **Tag**: `sha-<short sha>` of the commit, as tagged by the `cd-*` workflows (override with `image-tag`). The job fails if the image doesn't exist.
+- **No rollbacks**: if the deployed tag is `sha-<commit>` of a newer commit of the repo (CD runs finishing out of order, re-runs of old commits), the component is left as is. To roll back, revert the commit in the app repo or edit the infra repo by hand.
+- **Not onboarded yet**: the job only prints a warning, so CD stays green until `onboard-app` has run.
+- **Manual edits** to `image.tag`/`image.digest` in the infra repo are replaced by the next deploy; everything else in the file is kept.
+- Uses the same credentials as `onboard-app`; `dry-run: true` updates and validates without pushing.
 
 See the `inputs` section of each workflow for all options (`working-directory`, `runs-on`, toggles for each step, etc.).

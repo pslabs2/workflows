@@ -1,0 +1,304 @@
+name: Deploy app
+
+# Rolls out new images of an onboarded app: sets image.tag and image.digest of its
+# components in the infra repo's apps/<app>/values.yaml and commits the change, so
+# Argo CD syncs it. Call it after the cd-* jobs. Does nothing until the app has been
+# onboarded with onboard-app, and never rolls a component back to an older commit.
+
+on:
+  workflow_call:
+    inputs:
+      app-name:
+        description: App name, as given to onboard-app (defaults to the repository name)
+        type: string
+        default: ""
+      components:
+        description: Components to update, space or comma separated (defaults to every enabled component whose image this repo publishes, i.e. <image-prefix> or <image-prefix>-*)
+        type: string
+        default: ""
+      infra-repository:
+        description: GitOps repository (defaults to <owner>/infra)
+        type: string
+        default: ""
+      infra-ref:
+        description: Branch of the infra repo to commit to
+        type: string
+        default: main
+      chart-path:
+        description: Path of the shared chart in the infra repo, used to validate the values
+        type: string
+        default: charts/app
+      apps-path:
+        description: Directory of per-app values in the infra repo
+        type: string
+        default: apps
+      image-prefix:
+        description: Image name prefix of this repo's images (defaults to ghcr.io/<owner>/<repo>)
+        type: string
+        default: ""
+      image-tag:
+        description: Image tag to deploy (defaults to sha-<short commit SHA>, as tagged by the cd-* workflows)
+        type: string
+        default: ""
+      dry-run:
+        description: Update and validate the values, but don't push
+        type: boolean
+        default: false
+      app-client-id:
+        description: Client ID of a GitHub App with contents write on the infra repo (use with the app-private-key secret)
+        type: string
+        default: ""
+      runs-on:
+        description: Runner label
+        type: string
+        default: ubuntu-latest
+    secrets:
+      app-private-key:
+        description: Private key of the GitHub App given in app-client-id
+        required: false
+      infra-token:
+        description: Token with contents write on the infra repo (fine-grained PAT), used when no GitHub App is given
+        required: false
+    outputs:
+      changed:
+        description: Whether the values were (or, on a dry run, would be) changed
+        value: ${{ jobs.deploy.outputs.changed }}
+      commit:
+        description: SHA of the infra commit (empty if nothing was pushed)
+        value: ${{ jobs.deploy.outputs.commit }}
+
+permissions:
+  contents: read
+
+jobs:
+  deploy:
+    name: Deploy to infra
+    runs-on: ${{ inputs.runs-on }}
+    permissions:
+      contents: read
+      packages: read
+    # One rollout per app at a time; a newer pending run replaces an older pending one.
+    concurrency:
+      group: deploy-app-${{ github.repository }}-${{ inputs.app-name }}
+      cancel-in-progress: false
+    outputs:
+      changed: ${{ steps.update.outputs.changed }}
+      commit: ${{ steps.push.outputs.commit }}
+    steps:
+      - name: Resolve settings
+        id: vars
+        env:
+          OWNER: ${{ github.repository_owner }}
+          REPO: ${{ github.event.repository.name }}
+          SHA: ${{ github.sha }}
+          APP_NAME: ${{ inputs.app-name }}
+          INFRA_REPOSITORY: ${{ inputs.infra-repository }}
+          IMAGE_PREFIX: ${{ inputs.image-prefix }}
+          IMAGE_TAG: ${{ inputs.image-tag }}
+          CHART_PATH: ${{ inputs.chart-path }}
+          APPS_PATH: ${{ inputs.apps-path }}
+        run: |
+          # Same app name as onboard-app.
+          sanitize() { tr '[:upper:]' '[:lower:]' <<< "$1" | sed -E 's/[^a-z0-9-]+/-/g; s/^-+//; s/-+$//'; }
+          app=${APP_NAME:-$(sanitize "$REPO")}
+          if ! [[ ${#app} -le 53 && $app =~ ^[a-z0-9]([-a-z0-9]*[a-z0-9])?$ ]]; then
+            echo "::error::app-name '$app' must be a lowercase DNS label (a-z, 0-9, '-') of at most 53 characters"
+            exit 1
+          fi
+          for p in "$CHART_PATH" "$APPS_PATH"; do
+            if [[ -z $p || $p == /* || $p == *..* ]]; then
+              echo "::error::'$p' must be a relative path inside the infra repo"; exit 1
+            fi
+          done
+          prefix=${IMAGE_PREFIX:-ghcr.io/$OWNER/$REPO}
+          {
+            echo "app=$app"
+            echo "infra-repo=${INFRA_REPOSITORY:-$OWNER/infra}"
+            echo "image-prefix=${prefix,,}"
+            echo "image-tag=${IMAGE_TAG:-sha-${SHA::7}}"
+          } | tee -a "$GITHUB_OUTPUT"
+
+      - name: Check credentials
+        id: auth
+        env:
+          APP_CLIENT_ID: ${{ inputs.app-client-id }}
+          HAS_APP_KEY: ${{ secrets.app-private-key != '' }}
+          HAS_TOKEN: ${{ secrets.infra-token != '' }}
+          DRY_RUN: ${{ inputs.dry-run }}
+          INFRA_REPO: ${{ steps.vars.outputs.infra-repo }}
+        run: |
+          if [ -n "$APP_CLIENT_ID" ] && [ "$HAS_APP_KEY" = true ]; then
+            echo "method=app" >> "$GITHUB_OUTPUT"
+          elif [ -n "$APP_CLIENT_ID" ] || [ "$HAS_APP_KEY" = true ]; then
+            echo "::error::A GitHub App needs both the app-client-id input and the app-private-key secret"; exit 1
+          elif [ "$HAS_TOKEN" = true ]; then
+            echo "method=token" >> "$GITHUB_OUTPUT"
+          elif [ "$DRY_RUN" = true ]; then
+            echo "::notice::No infra credentials; the dry run reads $INFRA_REPO with the workflow token"
+            echo "method=none" >> "$GITHUB_OUTPUT"
+          else
+            echo "::error::Writing to $INFRA_REPO needs credentials: pass app-client-id + the app-private-key secret, or the infra-token secret"
+            exit 1
+          fi
+          echo "owner=${INFRA_REPO%%/*}" >> "$GITHUB_OUTPUT"
+          echo "repo=${INFRA_REPO#*/}" >> "$GITHUB_OUTPUT"
+
+      - name: Create GitHub App token
+        id: app-token
+        if: steps.auth.outputs.method == 'app'
+        uses: actions/create-github-app-token@v3
+        with:
+          client-id: ${{ inputs.app-client-id }}
+          private-key: ${{ secrets.app-private-key }}
+          owner: ${{ steps.auth.outputs.owner }}
+          repositories: ${{ steps.auth.outputs.repo }}
+          permission-contents: write
+
+      - name: Check out infra
+        uses: actions/checkout@v7
+        with:
+          repository: ${{ steps.vars.outputs.infra-repo }}
+          ref: ${{ inputs.infra-ref }}
+          path: infra
+          token: ${{ steps.app-token.outputs.token || secrets.infra-token || github.token }}
+          persist-credentials: ${{ !inputs.dry-run }}
+
+      - name: Log in to GHCR
+        uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+
+      - name: Update image tags
+        id: update
+        env:
+          APP: ${{ steps.vars.outputs.app }}
+          INFRA_REPO: ${{ steps.vars.outputs.infra-repo }}
+          CHART_PATH: ${{ inputs.chart-path }}
+          APPS_PATH: ${{ inputs.apps-path }}
+          COMPONENTS: ${{ inputs.components }}
+          IMAGE_PREFIX: ${{ steps.vars.outputs.image-prefix }}
+          IMAGE_TAG: ${{ steps.vars.outputs.image-tag }}
+          SOURCE_SHA: ${{ github.sha }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          values="infra/$APPS_PATH/$APP/values.yaml"
+          if [ ! -f "$values" ]; then
+            echo "::warning::$APP is not onboarded to $INFRA_REPO (no $APPS_PATH/$APP/values.yaml); run onboard-app first"
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          if [ -n "$COMPONENTS" ]; then
+            read -ra names <<< "${COMPONENTS//,/ }"
+            for name in "${names[@]}"; do
+              if [ "$(NAME=$name yq '.components | has(strenv(NAME))' "$values")" != true ]; then
+                echo "::error file=$values::No component $name in $APPS_PATH/$APP/values.yaml"; exit 1
+              fi
+            done
+          else
+            # Only this repo's images: leave third-party images (databases etc.) alone.
+            names=()
+            while IFS=$'\t' read -r name repo; do
+              [[ ${repo,,} == "$IMAGE_PREFIX" || ${repo,,} == "$IMAGE_PREFIX"-* ]] && names+=("$name")
+            done < <(yq '.components // {} | to_entries | .[] | select(.value.enabled != false)
+              | [.key, (.value.image.repository // "")] | @tsv' "$values")
+          fi
+          if [ ${#names[@]} -eq 0 ]; then
+            echo "::warning file=$values::No component of $APP uses an image under $IMAGE_PREFIX; set components"
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+
+          # Skips a rollout when the deployed tag is a newer commit of this repo, e.g. when
+          # CD runs finish out of order or an older commit is re-run.
+          is_older() {
+            local current=$1 cur_sha status
+            [[ $current =~ ^sha-([0-9a-f]{7,40})$ ]] || return 1
+            cur_sha=${BASH_REMATCH[1]}
+            [[ $IMAGE_TAG =~ ^sha-[0-9a-f]{7,40}$ ]] || return 1
+            if ! status=$(gh api "repos/$GITHUB_REPOSITORY/compare/$cur_sha...$SOURCE_SHA" --jq .status 2>/dev/null); then
+              echo "::warning::Can't compare the deployed commit $cur_sha with $SOURCE_SHA; deploying anyway"
+              return 1
+            fi
+            [ "$status" = behind ]
+          }
+
+          rows=()
+          kept=0
+          for name in "${names[@]}"; do
+            export NAME=$name
+            repo=$(yq '.components[strenv(NAME)].image.repository // ""' "$values")
+            [ -n "$repo" ] || repo="$IMAGE_PREFIX-$name"
+            current=$(yq '.components[strenv(NAME)].image.tag // ""' "$values")
+            if [ "$current" != "$IMAGE_TAG" ] && is_older "$current"; then
+              echo "::notice::$name: deployed $current is newer than $IMAGE_TAG; keeping it"
+              kept=$((kept + 1))
+              continue
+            fi
+            ref="$repo:$IMAGE_TAG"
+            if ! digest=$(docker buildx imagetools inspect "$ref" --format '{{json .Manifest}}' | jq -er .digest); then
+              echo "::error::Image $ref (component $name) not found. Run this after the cd-* jobs that publish it, or set image-tag"
+              exit 1
+            fi
+            echo "  $name: $ref@$digest"
+            DIGEST=$digest yq -i '
+              .components[strenv(NAME)].image.tag = strenv(IMAGE_TAG) |
+              .components[strenv(NAME)].image.digest = strenv(DIGEST)
+            ' "$values"
+            rows+=("| \`$name\` | \`${current:-none}\` | \`$IMAGE_TAG\` | \`${digest:0:19}…\` |")
+          done
+
+          git -C infra add -A
+          if git -C infra diff --cached --quiet; then
+            [ "$kept" -gt 0 ] || echo "::notice::$APP already runs $IMAGE_TAG"
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          git -C infra --no-pager diff --cached
+
+          # Validate exactly what Argo CD will render.
+          namespace=$(yq ea '[select(.kind == "Application" and .metadata.name == strenv(APP))
+            | .spec.destination.namespace] | .[0] // strenv(APP)' infra/clusters/*/"$APP.yaml" 2>/dev/null || echo "$APP")
+          helm lint "infra/$CHART_PATH" --strict -f "$values"
+          helm template "$APP" "infra/$CHART_PATH" -n "$namespace" -f "$values" > /dev/null
+
+          echo "changed=true" >> "$GITHUB_OUTPUT"
+          {
+            echo "### Deploy \`$APP\` $IMAGE_TAG → \`$INFRA_REPO\`"
+            echo
+            echo "| Component | From | To | Digest |"
+            echo "| --- | --- | --- | --- |"
+            printf '%s\n' "${rows[@]}"
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Commit and push
+        id: push
+        if: steps.update.outputs.changed == 'true' && !inputs.dry-run
+        working-directory: infra
+        env:
+          APP: ${{ steps.vars.outputs.app }}
+          IMAGE_TAG: ${{ steps.vars.outputs.image-tag }}
+          INFRA_REF: ${{ inputs.infra-ref }}
+          SOURCE_COMMIT: ${{ github.server_url }}/${{ github.repository }}/commit/${{ github.sha }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git commit -q -m "Deploy $APP $IMAGE_TAG" -m "Source: $SOURCE_COMMIT" -m "Generated by pslabs2/workflows deploy-app: $RUN_URL"
+          # Other repos may push to the infra repo at the same time.
+          for attempt in 1 2 3 4 5; do
+            if git push -q origin "HEAD:$INFRA_REF"; then
+              echo "commit=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
+              echo "Pushed $(git rev-parse --short HEAD) to $INFRA_REF"
+              exit 0
+            fi
+            echo "Push rejected (attempt $attempt); rebasing"
+            sleep $((attempt * 3))
+            git pull -q --rebase origin "$INFRA_REF"
+          done
+          echo "::error::Could not push to $INFRA_REF"
+          exit 1
