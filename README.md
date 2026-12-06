@@ -130,5 +130,6 @@ After onboarding, the infra repo is the source of truth. New images are rolled o
 - **Not onboarded yet**: the job only prints a warning, so CD stays green until `onboard-app` has run.
 - **Manual edits** to `image.tag`/`image.digest` in the infra repo are replaced by the next deploy; everything else in the file is kept.
 - Uses the same credentials as `onboard-app`; `dry-run: true` updates and validates without pushing.
+- **Job summary**: shows the deploy status with links to the infra repo and branch, the pushed commit, the values file, and each cluster's Application file. It also shows the namespace, the image, and a table of components (from, to, digest). Set `argocd-url` (e.g. `${{ vars.ARGOCD_URL }}`) to add a link to the app in Argo CD.
 
 See the `inputs` section of each workflow for all options (`working-directory`, `runs-on`, toggles for each step, etc.).

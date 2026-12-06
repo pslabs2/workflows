@@ -44,6 +44,10 @@ on:
         description: Update and validate the values, but don't push
         type: boolean
         default: false
+      argocd-url:
+        description: Base URL of the Argo CD UI (e.g. https://argocd.example.com), used to link the app in the job summary
+        type: string
+        default: ""
       app-client-id:
         description: Client ID of a GitHub App with contents write on the infra repo (use with the app-private-key secret)
         type: string
@@ -187,9 +191,29 @@ jobs:
           values="infra/$APPS_PATH/$APP/values.yaml"
           if [ ! -f "$values" ]; then
             echo "::warning::$APP is not onboarded to $INFRA_REPO (no $APPS_PATH/$APP/values.yaml); run onboard-app first"
+            echo "onboarded=false" >> "$GITHUB_OUTPUT"
             echo "changed=false" >> "$GITHUB_OUTPUT"
             exit 0
           fi
+          echo "onboarded=true" >> "$GITHUB_OUTPUT"
+
+          # Where Argo CD runs the app: clusters/<cluster>/<app>.yaml.
+          shopt -s nullglob
+          app_files=(infra/clusters/*/"$APP.yaml")
+          shopt -u nullglob
+          clusters=()
+          for f in "${app_files[@]}"; do clusters+=("$(basename "$(dirname "$f")")"); done
+          namespace=$APP
+          if [ ${#app_files[@]} -gt 0 ]; then
+            namespace=$(yq ea '[select(.kind == "Application" and .metadata.name == strenv(APP))
+              | .spec.destination.namespace] | .[0] // strenv(APP)' "${app_files[@]}" 2>/dev/null || echo "$APP")
+          fi
+          {
+            echo "clusters=${clusters[*]}"
+            echo "namespace=$namespace"
+          } >> "$GITHUB_OUTPUT"
+          rows_file="$RUNNER_TEMP/deploy-components.md"
+          : > "$rows_file"
 
           if [ -n "$COMPONENTS" ]; then
             read -ra names <<< "${COMPONENTS//,/ }"
@@ -260,19 +284,11 @@ jobs:
           git -C infra --no-pager diff --cached
 
           # Validate exactly what Argo CD will render.
-          namespace=$(yq ea '[select(.kind == "Application" and .metadata.name == strenv(APP))
-            | .spec.destination.namespace] | .[0] // strenv(APP)' infra/clusters/*/"$APP.yaml" 2>/dev/null || echo "$APP")
           helm lint "infra/$CHART_PATH" --strict -f "$values"
           helm template "$APP" "infra/$CHART_PATH" -n "$namespace" -f "$values" > /dev/null
 
           echo "changed=true" >> "$GITHUB_OUTPUT"
-          {
-            echo "### Deploy \`$APP\` $IMAGE_TAG → \`$INFRA_REPO\`"
-            echo
-            echo "| Component | From | To | Digest |"
-            echo "| --- | --- | --- | --- |"
-            printf '%s\n' "${rows[@]}"
-          } >> "$GITHUB_STEP_SUMMARY"
+          printf '%s\n' "${rows[@]}" > "$rows_file"
 
       - name: Commit and push
         id: push
@@ -302,3 +318,61 @@ jobs:
           done
           echo "::error::Could not push to $INFRA_REF"
           exit 1
+
+      - name: Write job summary
+        if: ${{ !cancelled() && steps.vars.outcome == 'success' }}
+        env:
+          APP: ${{ steps.vars.outputs.app }}
+          INFRA_REPO: ${{ steps.vars.outputs.infra-repo }}
+          INFRA_REF: ${{ inputs.infra-ref }}
+          APPS_PATH: ${{ inputs.apps-path }}
+          IMAGE_PREFIX: ${{ steps.vars.outputs.image-prefix }}
+          IMAGE_TAG: ${{ steps.vars.outputs.image-tag }}
+          ARGOCD_URL: ${{ inputs.argocd-url }}
+          DRY_RUN: ${{ inputs.dry-run }}
+          ONBOARDED: ${{ steps.update.outputs.onboarded }}
+          CHANGED: ${{ steps.update.outputs.changed }}
+          CLUSTERS: ${{ steps.update.outputs.clusters }}
+          NAMESPACE: ${{ steps.update.outputs.namespace }}
+          UPDATE_OUTCOME: ${{ steps.update.outcome }}
+          PUSH_OUTCOME: ${{ steps.push.outcome }}
+          COMMIT: ${{ steps.push.outputs.commit }}
+          SERVER_URL: ${{ github.server_url }}
+        run: |
+          repo_url="$SERVER_URL/$INFRA_REPO"
+          values_path="$APPS_PATH/$APP/values.yaml"
+          if [ -n "$COMMIT" ]; then
+            status="✅ Deployed in [\`${COMMIT::7}\`]($repo_url/commit/$COMMIT)"
+          elif [ "$UPDATE_OUTCOME" != success ] || [ "$PUSH_OUTCOME" = failure ]; then
+            status="❌ Failed"
+          elif [ "$ONBOARDED" != true ]; then
+            status="⚠️ Not onboarded (run onboard-app first)"
+          elif [ "$CHANGED" = true ] && [ "$DRY_RUN" = true ]; then
+            status="🧪 Dry run: changes validated, not pushed"
+          else
+            status="➖ No changes, already up to date"
+          fi
+          clusters=""
+          for c in $CLUSTERS; do
+            clusters+="${clusters:+, }[\`$c\`]($repo_url/blob/$INFRA_REF/clusters/$c/$APP.yaml)"
+          done
+          rows_file="$RUNNER_TEMP/deploy-components.md"
+          {
+            echo "### 🚀 Deploy \`$APP\` $IMAGE_TAG"
+            echo
+            echo "| Target | |"
+            echo "| --- | --- |"
+            echo "| Status | $status |"
+            echo "| Infra repo | [$INFRA_REPO]($repo_url) @ [\`$INFRA_REF\`]($repo_url/tree/$INFRA_REF) |"
+            echo "| Values | [\`$values_path\`]($repo_url/blob/$INFRA_REF/$values_path) |"
+            [ -z "$clusters" ] || echo "| Cluster | $clusters |"
+            [ -z "$NAMESPACE" ] || echo "| Namespace | \`$NAMESPACE\` |"
+            [ -z "$ARGOCD_URL" ] || echo "| Argo CD | [$APP](${ARGOCD_URL%/}/applications/argocd/$APP) |"
+            echo "| Image | \`$IMAGE_PREFIX:$IMAGE_TAG\` |"
+            if [ -s "$rows_file" ]; then
+              echo
+              echo "| Component | From | To | Digest |"
+              echo "| --- | --- | --- | --- |"
+              cat "$rows_file"
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
