@@ -16,9 +16,13 @@ on:
         type: string
         default: "."
       install-command:
-        description: Command to install dependencies (auto-detected if empty)
+        description: pip install command (auto-detected if empty; not supported with uv)
         type: string
         default: ""
+      dependency-manager:
+        description: "Dependency manager: pip or uv (requires uv.lock and CI tools in the project)"
+        type: string
+        default: pip
       run-lint:
         description: Run ruff lint and format checks
         type: boolean
@@ -53,17 +57,49 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
+      - name: Validate dependency manager
+        env:
+          MANAGER: ${{ inputs.dependency-manager }}
+          INSTALL_COMMAND: ${{ inputs.install-command }}
+        run: |
+          case "$MANAGER" in
+            pip) ;;
+            uv)
+              if [ -n "$INSTALL_COMMAND" ]; then
+                echo "::error::install-command is not supported with uv"; exit 1
+              fi
+              ;;
+            *) echo "::error::Unsupported dependency-manager '$MANAGER' (use pip or uv)"; exit 1 ;;
+          esac
+
       - name: Set up Python
         uses: actions/setup-python@v7
         with:
           python-version: ${{ inputs.python-version-file == '' && inputs.python-version || '' }}
           python-version-file: ${{ inputs.python-version-file }}
-          cache: pip
+          cache: ${{ inputs.dependency-manager == 'pip' && 'pip' || '' }}
           cache-dependency-path: |
             ${{ inputs.working-directory }}/requirements*.txt
             ${{ inputs.working-directory }}/pyproject.toml
 
-      - name: Install dependencies
+      - name: Set up uv
+        if: inputs.dependency-manager == 'uv'
+        uses: astral-sh/setup-uv@v7
+        with:
+          version: "0.13.10"
+          working-directory: ${{ inputs.working-directory }}
+          enable-cache: true
+
+      - name: Install dependencies with uv
+        if: inputs.dependency-manager == 'uv'
+        env:
+          UV_PROJECT_ENVIRONMENT: .venv
+        run: |
+          uv sync --locked
+          echo "$PWD/.venv/bin" >> "$GITHUB_PATH"
+
+      - name: Install dependencies with pip
+        if: inputs.dependency-manager == 'pip'
         env:
           INSTALL_COMMAND: ${{ inputs.install-command }}
         run: |
